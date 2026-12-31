@@ -86,6 +86,7 @@ local limitLogged = false
 local startedAt = nil -- os.clock() saat start(), nil kalau berhenti
 local earnings = {} -- { at, amount } dalam RATE_WINDOW terakhir
 local vacantSince = {} -- [kamar] = os.clock() saat pertama terlihat kosong
+local brokenSince = {} -- [kamar] = kapan mulai rusak
 local held = 0 -- uang tabungan kamar yang tidak boleh dipakai upgrade
 local goal = nil -- harga bangunan yang sedang ditabung
 
@@ -223,8 +224,10 @@ local function applySnapshot(snap)
 	-- Salin: tabel dari Changed tidak boleh diubah di tempat.
 	local merged = table.clone(snap)
 	merged.Rooms = rooms
+	local now = os.clock()
 	for id, room in rooms do
-		vacantSince[id] = not room.Tenant and (vacantSince[id] or os.clock()) or nil
+		vacantSince[id] = not room.Tenant and (vacantSince[id] or now) or nil
+		brokenSince[id] = room.Tenant and room.Tenant.Broken and (brokenSince[id] or now) or nil
 	end
 	merged.Lots = {}
 	for _, lot in snap.Lots or {} do
@@ -369,6 +372,55 @@ local function workUntil(deadline)
 	task.wait(math.max(0, deadline - os.clock()))
 end
 
+-- Lebih mepet dari jeda pembayaran: 1,05 detik sudah terbukti selalu diterima server.
+local REPAIR_TIME = Balance.MinTime.Repair + 0.1
+
+local function repairRoom(id)
+	local key = "Repair:" .. id
+	if not ready(key) then
+		return
+	end
+	local started = req("RepairStart", { Room = id })
+	local startedAt = os.clock()
+	if not started then
+		failed(key, { "perbaiki kamar %s", id })
+		return
+	end
+	workUntil(startedAt + REPAIR_TIME)
+	local result = req("Repair")
+	if result then
+		succeeded(key)
+		count("repaired")
+		log("kamar %s diperbaiki (%s), tip %s", id, tostring(started.Key), rupiah(result.Tip or 0))
+	else
+		failed(key, { "perbaiki kamar %s", id })
+	end
+end
+
+-- Kamar yang paling lama rusak.
+local function longestBroken(handled)
+	local longest
+	for id, since in brokenSince do
+		if not (handled and handled[id]) and ready("Repair:" .. id) then
+			local best = longest and brokenSince[longest]
+			if not longest or since < best or since == best and id < longest then
+				longest = id
+			end
+		end
+	end
+	return longest
+end
+
+-- Untuk jeda wajib pembayaran dan pemeriksaan calon: sekalian perbaiki satu kamar.
+-- Perbaikan boleh sedikit melewati jeda; tetap lebih cepat daripada dikerjakan terpisah.
+local function repairUntil(deadline)
+	local broken = M.CFG.repair and deadline - os.clock() > REPAIR_TIME / 2 and longestBroken()
+	if broken then
+		repairRoom(broken)
+	end
+	workUntil(deadline)
+end
+
 local function collectRoom(id)
 	local key = "Collect:" .. id
 	local subject = { "tagih kamar %s", id }
@@ -393,7 +445,7 @@ local function collectRoom(id)
 	end
 
 	local payload = paymentPayload(payment)
-	workUntil(startedAt + minTime(payment.Method))
+	repairUntil(startedAt + minTime(payment.Method))
 	local receipt
 	for _ = 1, 10 do -- sama dengan retry di Client.Main.collect
 		receipt = req("Pay", payload)
@@ -422,27 +474,6 @@ local function collectRoom(id)
 		req("MoveIn", { Room = id }) -- penghuni baru: client asli juga memanggil ini
 	end
 	return true
-end
-
-local function repairRoom(id)
-	local key = "Repair:" .. id
-	if not ready(key) then
-		return
-	end
-	local started = req("RepairStart", { Room = id })
-	if not started then
-		failed(key, { "perbaiki kamar %s", id })
-		return
-	end
-	task.wait(math.max(1.2, minTime("Repair")))
-	local result = req("Repair")
-	if result then
-		succeeded(key)
-		count("repaired")
-		log("kamar %s diperbaiki (%s), tip %s", id, tostring(started.Key), rupiah(result.Tip or 0))
-	else
-		failed(key, { "perbaiki kamar %s", id })
-	end
 end
 
 local function evictRoom(id, tenant)
@@ -823,12 +854,13 @@ local function meetApplicant()
 		failed(key, { "periksa %s", name }, { "kartu tidak dikenal (%s)", unreadable })
 		return
 	end
-	task.wait(math.max(0, minTime("Check") - (os.clock() - startedAt)))
+	repairUntil(startedAt + minTime("Check"))
 
 	local accept = next(marks) == nil
 	local result = req("Decide", { Accept = accept, Marks = marks })
 	if not result then
 		failed(key) -- calon pergi atau diambil resepsionis saat diperiksa
+		count("missed")
 		return
 	end
 	succeeded(key)
@@ -1140,17 +1172,14 @@ end
 ---------------------------------------------------------------- loop
 
 local JOBS_PER_ROUND = 12 -- putaran pendek: kamar yang gagal ditagih cepat dicoba lagi
-local REPAIR_EVERY = 4 -- kamar rusak tetap dapat giliran walau tagihan menumpuk
 
 -- Kamar berikutnya: tagihan bernilai terbesar dulu, lalu kamar rusak.
-local function nextJob(handled, repairFirst)
-	local due, dueValue, broken
+-- Kamar rusak tetap dapat giliran saat tagihan menumpuk, lewat repairUntil.
+local function nextJob(handled)
+	local due, dueValue
 	for id, room in state.Rooms do
 		local tenant = room.Tenant
 		if tenant and not handled[id] then
-			if tenant.Broken and (not broken or id < broken) then
-				broken = id
-			end
 			if tenant.Due and not stalling(id, tenant) then
 				local value = room.Bill or 0 -- sewa x jumlah bulan, sudah termasuk potongan
 				if not due or value > dueValue or value == dueValue and id < due then
@@ -1159,7 +1188,7 @@ local function nextJob(handled, repairFirst)
 			end
 		end
 	end
-	return repairFirst and broken or due or broken
+	return due or M.CFG.repair and longestBroken(handled) or nil
 end
 
 local function step(isCurrent)
@@ -1172,7 +1201,6 @@ local function step(isCurrent)
 	end
 
 	local handled = {} -- tiap kamar paling banyak satu kali per putaran
-	local sinceRepair = 0
 	for _ = 1, JOBS_PER_ROUND do
 		if not isCurrent() or playerBusy() then
 			return
@@ -1182,12 +1210,11 @@ local function step(isCurrent)
 			meetApplicant()
 		end
 		-- Dipilih ulang tiap kali, karena tagihan baru bisa muncul saat menunggu server.
-		local id = nextJob(handled, sinceRepair >= REPAIR_EVERY)
+		local id = nextJob(handled)
 		if not id then
 			break
 		end
 		local tenant = state.Rooms[id].Tenant
-		sinceRepair = tenant.Broken and 0 or sinceRepair + 1
 		handleRoom(id, tenant)
 		local now = state.Rooms[id] and state.Rooms[id].Tenant
 		-- Baru selesai diperbaiki dan masih menunggak: tagih di putaran ini juga.
@@ -1230,6 +1257,7 @@ function M.start()
 	startedAt = os.clock()
 	table.clear(earnings)
 	table.clear(vacantSince)
+	table.clear(brokenSince)
 	changedConnection = Remotes.Changed.OnClientEvent:Connect(applySnapshot)
 	-- Roblox memicu Idled setelah 2 menit tanpa input dan mengeluarkan pemain di menit ke-20.
 	idledConnection = Players.LocalPlayer.Idled:Connect(function()
